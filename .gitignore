@@ -1,0 +1,4 @@
+# Tacticus War Forge — .gitignore
+api_response.json
+site/
+.DS_Store
