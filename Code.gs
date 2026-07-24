@@ -195,7 +195,7 @@ function main() {
     var defTeams = buildDefenseTeams(roster, capsList, metaStats);
 
     // --- Шаг 4: Построение команд нападения ---
-    var offTeams = buildOffenseTeams(roster, metaStats);
+    var offTeams = buildOffenseTeams(roster, metaStats, capsList);
 
     // --- Шаг 5: Вывод результатов ---
     renderResults(defTeams, offTeams, capsList);
@@ -822,6 +822,34 @@ function buildDefenseTeams(roster, capsList, metaStats) {
     defenseTeams.push(team);
   }
 
+  // --- Шаг 3: Дополнение неполных команд персонажами из оставшегося пула ---
+  // Если в ростере недостаточно персонажей с ненулевым defWR (< 25),
+  // последние команды могут оказаться меньше 5 персонажей.
+  // Дополняем их персонажами с defWR=0 из оставшегося пула.
+  for (var t = 0; t < defenseTeams.length; t++) {
+    var team = defenseTeams[t];
+    if (team.length < 5 && pool.length > 0) {
+      var needed = 5 - team.length;
+      var fillCount = Math.min(needed, pool.length);
+      var filledNames = [];
+      for (var f = 0; f < fillCount; f++) {
+        var filler = pool[f];
+        filledNames.push(filler.name);
+        team.push({
+          name: filler.name,
+          rarity: filler.rarity,
+          rank: filler.rank,
+          defWinRate: filler.defWinRate,
+          effectiveRank: 0,
+          defenseScore: 0
+        });
+      }
+      pool.splice(0, fillCount);
+      log('Защита #' + (t + 1) + ': дополнена ' + fillCount +
+          ' персонажами с defWR=0: ' + filledNames.join(', '));
+    }
+  }
+
   return defenseTeams;
 }
 
@@ -831,18 +859,30 @@ function buildDefenseTeams(roster, capsList, metaStats) {
 
 /**
  * Строит 10 команд нападения (по 5 персонажей в каждой).
- * Берёт топ-50 персонажей по OFF Win Rate и нарезает на 10 команд.
- * Без учёта капов, без исключения из пула.
+ * Берёт топ-50 персонажей по Offense Score и нарезает на 10 команд.
+ * Эффективный ранг каждого персонажа урезается по высшему капу поля боя
+ * (та же логика Rarity Cap, что и в защите).
  *
  * @param {Object[]} roster — ростер игрока
  * @param {Object} metaStats — мета-статистика
+ * @param {string[]} capsList — массив из 5 rarity caps (используется высший, capsList[0])
  * @return {Object[][]} массив из 10 команд, каждая — массив из 5 персонажей
  */
-function buildOffenseTeams(roster, metaStats) {
+function buildOffenseTeams(roster, metaStats, capsList) {
   // Таблица для преобразования ранга из шкалы RANK_POWER (0–5) в сырой ранг API (0–17).
   // Используется та же таблица, что и в buildDefenseTeams, для согласованности:
   //   Stone(0)→0, Iron(1)→3, Bronze(2)→6, Silver(3)→9, Gold(4)→12, Diamond(5)→17
   var RANK_POWER_TO_RAW = [0, 3, 6, 9, 12, 17];
+
+  // --- Определяем высший кап (первый в списке — самый сильный) ---
+  var highestCap = (capsList && capsList.length > 0) ? capsList[0] : null;
+  var highestCapIndex = highestCap ? RARITY_ORDER.indexOf(highestCap) : -1;
+
+  if (highestCapIndex === -1) {
+    log('ВНИМАНИЕ: не удалось определить высший кап для нападения, ранг не урезается.');
+  } else {
+    log('Нападение: высший кап = ' + highestCap + ' (индекс ' + highestCapIndex + '), макс. ранг = ' + RARITY_MAX_RANK[highestCap]);
+  }
 
   // --- Шаг 1: Формирование массива всех персонажей с offWinRate ---
   var allUnits = [];
@@ -860,13 +900,31 @@ function buildOffenseTeams(roster, metaStats) {
       ? RANK_POWER_TO_RAW[unit.rank]
       : 0;
 
-    // --- Шаг 2: Расчёт offenseScore = сырой_ранг * offWinRate ---
-    var offenseScore = rawRank * offWinRate;
+    // --- Расчёт effectiveRank с учётом высшего капа ---
+    var rarityIndex = RARITY_ORDER.indexOf(unit.rarity);
+    var effectiveRankRaw;
+
+    if (rarityIndex === -1) {
+      // Неизвестная редкость — используем сырой ранг без срезки
+      effectiveRankRaw = rawRank;
+      log('Пропущен персонаж с неизвестной редкостью в нападении: ' + unit.name + ' (' + unit.rarity + ')');
+    } else if (highestCapIndex !== -1 && rarityIndex < highestCapIndex) {
+      // Персонаж превышает высший кап — срезаем эффективный ранг до максимума капа
+      effectiveRankRaw = RARITY_MAX_RANK[highestCap];
+    } else {
+      // Персонаж в пределах капа — используем фактический ранг (сырой)
+      effectiveRankRaw = rawRank;
+    }
+
+    // --- Шаг 2: Расчёт offenseScore = effectiveRank * offWinRate ---
+    var offenseScore = effectiveRankRaw * offWinRate;
 
     allUnits.push({
       name: unit.name,
       rarity: unit.rarity,
       rank: unit.rank,
+      rawRank: rawRank,
+      effectiveRank: effectiveRankRaw,
       offWinRate: offWinRate,
       offenseScore: offenseScore
     });
@@ -882,28 +940,46 @@ function buildOffenseTeams(roster, metaStats) {
   // --- Шаг 4: Берём топ-50 персонажей (или меньше, если ростер меньше 50) ---
   var topCount = Math.min(50, allUnits.length);
   var topUnits = allUnits.slice(0, topCount);
+  // Резерв: персонажи за пределами топ-50 (для заполнения неполных команд)
+  var reserveUnits = allUnits.slice(topCount);
 
-  log('Отобрано топ-' + topCount + ' персонажей для команд нападения');
+  log('Отобрано топ-' + topCount + ' персонажей для команд нападения' +
+      (reserveUnits.length > 0 ? ' (резерв: ' + reserveUnits.length + ')' : ''));
 
-  // --- Шаг 5: Нарезка по 5 персонажей в команду (до 10 команд) ---
+  // --- Шаг 5: Нарезка по 5 персонажей в команду (ровно 10 команд) ---
   var offenseTeams = [];
-  var teamCount = Math.min(10, Math.ceil(topUnits.length / 5));
+  var TEAMS_COUNT = 10;
+  var TEAM_SIZE = 5;
 
-  for (var t = 0; t < teamCount; t++) {
-    var start = t * 5;
-    var end = Math.min(start + 5, topUnits.length);
+  for (var t = 0; t < TEAMS_COUNT; t++) {
+    var start = t * TEAM_SIZE;
+    var end = Math.min(start + TEAM_SIZE, topUnits.length);
     var team = topUnits.slice(start, end);
+
+    // --- Шаг 5a: Если команда меньше 5 — дополняем из резерва ---
+    if (team.length < TEAM_SIZE && reserveUnits.length > 0) {
+      var needed = TEAM_SIZE - team.length;
+      var fillCount = Math.min(needed, reserveUnits.length);
+      var fillUnits = reserveUnits.splice(0, fillCount);
+      log('Команда нападения #' + (t + 1) + ': дополнена ' + fillCount +
+          ' персонажами из резерва (offWinRate ≈ 0): ' +
+          fillUnits.map(function(u) { return u.name; }).join(', '));
+      team = team.concat(fillUnits);
+    }
 
     // --- Логирование: состав команды и суммарный Offense Score ---
     var totalScore = 0;
     var names = [];
     for (var tn = 0; tn < team.length; tn++) {
       totalScore += team[tn].offenseScore;
-      names.push(team[tn].name + ' (score:' + team[tn].offenseScore.toFixed(2) + ')');
+      names.push(team[tn].name +
+          ' (эфф.ранг:' + team[tn].effectiveRank +
+          ', score:' + team[tn].offenseScore.toFixed(2) + ')');
     }
     log('Нападение #' + (t + 1) + ': ' +
         names.join(' | ') +
-        ' || Суммарный Offense Score: ' + totalScore.toFixed(2));
+        ' || Суммарный Offense Score: ' + totalScore.toFixed(2) +
+        ' || Размер: ' + team.length + '/' + TEAM_SIZE);
 
     offenseTeams.push(team);
   }
@@ -1017,8 +1093,9 @@ function renderResults(defTeams, offTeams, capsList) {
     }
 
     // Если команда меньше 5 (не хватило персонажей) — заполняем оставшиеся
-    // строки пустыми ячейками с границами для сохранения структуры таблицы
+    // строки прочерками с границами для сохранения структуры таблицы
     for (var fill = team.length; fill < 5; fill++) {
+      sheet.getRange(currentRow, 5).setValue('—');
       sheet.getRange(currentRow, 5, 1, 4)
         .setBorder(true, true, true, true, true, true);
       currentRow++;
@@ -1091,8 +1168,9 @@ function renderResults(defTeams, offTeams, capsList) {
       currentRow++;
     }
 
-    // Заполнение пустых строк, если команда меньше 5 персонажей
+    // Заполнение пустых строк прочерками, если команда меньше 5 персонажей
     for (var oFill = offTeam.length; oFill < 5; oFill++) {
+      sheet.getRange(currentRow, 5).setValue('—');
       sheet.getRange(currentRow, 5, 1, 4)
         .setBorder(true, true, true, true, true, true);
       currentRow++;
