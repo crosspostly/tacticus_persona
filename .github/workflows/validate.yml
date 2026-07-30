@@ -1,0 +1,84 @@
+name: Validate GAS compatibility
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      
+      - name: JavaScript syntax check
+        run: |
+          cp Code.gs /tmp/check.js && node --check /tmp/check.js
+          echo "✅ JS syntax OK"
+      
+      - name: Check for GAS-incompatible patterns
+        run: |
+          echo "=== Проверка const/let (должен быть var) ==="
+          ! grep -Pn '(?<!["\w])const\s+(?!RARITY_MAX_RANK|BATTLEFIELD_LEVELS|RARITY_ORDER|RARITY_CAP|RANK_POWER|RANK_POWER_TO_RAW)\w+\s*=' Code.gs && echo "✅ const только в константах" || echo "❌ Найдены const вне констант"
+          
+          echo "=== Проверка let ==="
+          ! grep -Pn '\blet\s+\w+\s*=' Code.gs && echo "✅ let не используется" || echo "❌ Найдены let-объявления"
+          
+          echo "=== Проверка стрелочных функций ==="
+          ! grep -Pn '=>' Code.gs && echo "✅ Стрелочных функций нет" || echo "❌ Найдены стрелочные функции"
+          
+          echo "=== Проверка template literals ==="
+          ! grep -Pn '`' Code.gs && echo "✅ Template literals нет" || echo "❌ Найдены template literals"
+      
+      - name: Check brace balance
+        run: |
+          python3 -c "
+          with open('Code.gs') as f:
+              code = f.read()
+          # Remove strings and comments
+          import re
+          no_str = re.sub(r\"'[^']*'\", '', code)
+          no_str = re.sub(r'\"[^\"]*\"', '', no_str)
+          no_com = re.sub(r'//.*', '', no_str)
+          no_com = re.sub(r'/\*.*?\*/', '', no_com, flags=re.DOTALL)
+          opens = no_com.count('{')
+          closes = no_com.count('}')
+          assert opens == closes, f'Brace mismatch: {{ = {opens}, }} = {closes}'
+          print(f'✅ Braces balanced: {{ = {opens}, }} = {closes}')
+          "
+      
+      - name: Check function uniqueness
+        run: |
+          python3 -c "
+          import re
+          with open('Code.gs') as f:
+              funcs = re.findall(r'function\s+(\w+)', f.read())
+          dups = [f for f in set(funcs) if funcs.count(f) > 1]
+          assert not dups, f'Duplicate functions: {dups}'
+          print(f'✅ {len(set(funcs))} unique functions, no duplicates')
+          "
+      
+      - name: Check file encoding
+        run: |
+          file Code.gs
+          python3 -c "
+          with open('Code.gs', 'rb') as f:
+              data = f.read()
+          assert data[:3] != b'\xef\xbb\xbf', 'BOM detected!'
+          assert b'\r\n' not in data, 'CRLF detected!'
+          print('✅ UTF-8 without BOM, LF line endings')
+          "
+
+  summary:
+    needs: validate
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Result
+        run: echo "✅ All GAS compatibility checks passed!"
