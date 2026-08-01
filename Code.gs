@@ -20,10 +20,36 @@ var BATTLEFIELD_LEVELS = {
 };
 
 /**
- * Порядок редкостей от высшей к низшей (для сравнения).
- * Индекс 0 = высшая (Legendary), индекс выше = низшая.
+ * FIX 1: Пороги сырого ранга из API (RAW_RANK_THRESHOLDS).
+ * Используются для маппинга rank → rarity и проверки Epic-слотов.
+ *
+ *   Stone   = 0
+ *   Iron    = 1–3
+ *   Bronze  = 4–6
+ *   Silver  = 7–9
+ *   Gold    = 10–12   ← Gold 1 = 10
+ *   Diamond = 13–17
  */
-var RARITY_ORDER = ['Legendary', 'Epic', 'Rare', 'Uncommon', 'Common'];
+var RAW_RANK_THRESHOLDS = {
+  STONE:   0,
+  IRON:    1,
+  BRONZE:  4,
+  SILVER:  7,
+  GOLD_1:  10,
+  GOLD_2:  11,
+  GOLD_3:  12,
+  DIAMOND: 13
+};
+
+/**
+ * Порядок редкостей от высшей к низшей (для сравнения и отображения).
+ * Индекс 0 = высшая (Mythic), индекс выше = низшая.
+ *
+ * FIX 1: добавлен Mythic (Diamond-ранг, rawRank ≥ 13).
+ * Legendary теперь соответствует Gold (rawRank 10–12).
+ * Epic — Silver (rawRank 7–9).
+ */
+var RARITY_ORDER = ['Mythic', 'Legendary', 'Epic', 'Rare', 'Uncommon', 'Common'];
 
 /**
  * Словарь рангов (уровней прокачки) → числовой коэффициент силы.
@@ -43,20 +69,44 @@ var RANK_POWER = {
  * Используется для срезки (capping) эффективного ранга персонажа,
  * когда его редкость превышает rarity cap линии защиты.
  *
- * Значения соответствуют верхней границе tier'а:
- *   Common:    3  (Iron III)
- *   Uncommon:  6  (Bronze III)
- *   Rare:      9  (Silver III)
- *   Epic:     12  (Gold III)
- *   Legendary:17  (Diamond III и выше)
+ * FIX 1: обновлены значения под новую схему редкостей:
+ *   Common:     0  (Stone)
+ *   Uncommon:   3  (Iron III)
+ *   Rare:       6  (Bronze III)
+ *   Epic:       9  (Silver III)
+ *   Legendary: 12  (Gold III)
+ *   Mythic:    17  (Diamond III и выше)
  */
 var RARITY_MAX_RANK = {
-  'Common':    3,
-  'Uncommon':  6,
-  'Rare':      9,
-  'Epic':     12,
-  'Legendary':17
+  'Common':     0,
+  'Uncommon':   3,
+  'Rare':       6,
+  'Epic':       9,
+  'Legendary': 12,
+  'Mythic':    17
 };
+
+/**
+ * FIX 1/2: Маппинг названия капа (как в BATTLEFIELD_LEVELS) → maxRawRank.
+ * Капы сохраняют прежние границы сырого ранга независимо от новой схемы редкостей:
+ *   Epic      → maxRawRank = 12 (Gold III)
+ *   Rare      → maxRawRank =  9 (Silver III)
+ *   Uncommon  → maxRawRank =  6 (Bronze III)
+ *   Common    → maxRawRank =  3 (Iron III)
+ */
+var CAP_MAX_RANK = {
+  'Epic':     12,
+  'Rare':      9,
+  'Uncommon':  6,
+  'Common':    3
+};
+
+/**
+ * FIX 1: RANK_POWER → минимальный сырой ранг.
+ * Используется для сравнения с rawRank из API.
+ * Индекс = RANK_POWER (0=Stone, 1=Iron, 2=Bronze, 3=Silver, 4=Gold, 5=Diamond).
+ */
+var RANK_POWER_TO_RAW_MIN = [0, 1, 4, 7, 10, 13];
 
 // ============================================================================
 // МЕНЮ
@@ -191,11 +241,13 @@ function main() {
     // --- Шаг 2: Загрузка мета-статистики ---
     var metaStats = getMetaStats();
 
-    // --- Шаг 3: Построение команд защиты ---
-    var defTeams = buildDefenseTeams(roster, capsList, metaStats);
+    // --- Шаг 3: Построение команд защиты (FIX 2: Epic-слоты Gold1+) ---
+    var defResult = buildDefenseTeams(roster, capsList, metaStats);
+    var defTeams = defResult.defenseTeams;
+    var defUsedNames = defResult.usedNames;
 
-    // --- Шаг 4: Построение команд нападения ---
-    var offTeams = buildOffenseTeams(roster, metaStats, capsList);
+    // --- Шаг 4: Построение команд нападения (FIX 3/4/6: наихудший кап, исключение защиты, сортировка резерва) ---
+    var offTeams = buildOffenseTeams(roster, metaStats, capsList, defUsedNames);
 
     // --- Шаг 5: Вывод результатов ---
     renderResults(defTeams, offTeams, capsList);
@@ -282,10 +334,15 @@ function fetchUserRoster(apiKey) {
     for (var i = 0; i < units.length; i++) {
       try {
         var unit = units[i];
+        // FIX 1: нормализуем ранг один раз, затем передаём в normalizeRarity
+        var rankPower = normalizeRank(unit);
+        // Сохраняем сырой ранг из API для алгоритмов защиты/нападения (FIX 1/2/3)
+        var rawRank = (typeof unit.rank === 'number') ? unit.rank : RANK_POWER_TO_RAW_MIN[rankPower];
         var normalized = {
           name: unit.name || unit.id || 'Неизвестный',
-          rarity: normalizeRarity(unit),
-          rank: normalizeRank(unit)
+          rawRank: rawRank,
+          rank: rankPower,
+          rarity: normalizeRarity(rankPower)
         };
         roster.push(normalized);
       } catch (e) {
@@ -310,77 +367,31 @@ function fetchUserRoster(apiKey) {
 }
 
 /**
- * Нормализует редкость персонажа из данных API.
+ * FIX 1 — Нормализует редкость персонажа по RANK_POWER (уже нормализованному рангу).
+ * Принимает rankPower (0–5), а НЕ сырой rank из API.
+ * Устранена рассинхронизация: единственный источник истины — normalizeRank.
  *
- * Для Guild Wars редкость определяется уровнем прокачки (rank),
- * а не progressionIndex (звёздами/вознесениями):
+ * Маппинг RANK_POWER → редкость (по порогам RAW_RANK_THRESHOLDS):
+ *   5 (Diamond) → Mythic     (сырой ранг ≥ 13)
+ *   4 (Gold)    → Legendary  (сырой ранг 10–12)
+ *   3 (Silver)  → Epic       (сырой ранг 7–9)
+ *   2 (Bronze)  → Rare       (сырой ранг 4–6)
+ *   1 (Iron)    → Uncommon   (сырой ранг 1–3)
+ *   0 (Stone)   → Common     (сырой ранг 0)
  *
- *   rank 1–3   → Common    (Iron I–III)
- *   rank 4–6   → Uncommon  (Bronze I–III)
- *   rank 7–9   → Rare      (Silver I–III)
- *   rank 10–12 → Epic      (Gold I–III)
- *   rank 13+   → Legendary (Diamond I+)
- *
- * Запасные способы (если rank отсутствует):
- *   1) progressionIndex (устаревший метод, звёзды/вознесения)
- *   2) rarity (строка), возможно с префиксом звёзд: "Epic", "3 Star Rare" и т.д.
- *
- * @param {Object} unit — объект юнита из API
+ * @param {number} rankPower — значение из RANK_POWER (0–5)
  * @return {string} нормализованная редкость из RARITY_ORDER
  */
-function normalizeRarity(unit) {
-  // --- Основной способ: rank (целое число из API) ---
-  // Редкость для Rarity Caps в Guild Wars определяется уровнем прокачки.
-  if (typeof unit.rank === 'number') {
-    var r = unit.rank;
-    if (r >= 13) return 'Legendary';
-    if (r >= 10) return 'Epic';
-    if (r >= 7)  return 'Rare';
-    if (r >= 4)  return 'Uncommon';
-    return 'Common';
+function normalizeRarity(rankPower) {
+  // FIX 1: switch по RANK_POWER вместо дублирования порогов из normalizeRank
+  switch (rankPower) {
+    case RANK_POWER['Diamond']: return 'Mythic';    // 5
+    case RANK_POWER['Gold']:    return 'Legendary'; // 4
+    case RANK_POWER['Silver']:  return 'Epic';      // 3
+    case RANK_POWER['Bronze']:  return 'Rare';      // 2
+    case RANK_POWER['Iron']:    return 'Uncommon';  // 1
+    default:                    return 'Common';    // 0 (Stone)
   }
-
-  // --- Запасной способ 1: progressionIndex (звёзды/вознесения, устаревший) ---
-  // Оставлен для обратной совместимости, если rank отсутствует в данных API.
-  if (typeof unit.progressionIndex === 'number') {
-    var idx = unit.progressionIndex;
-    if (idx >= 12) return 'Legendary';
-    if (idx >= 9)  return 'Epic';
-    if (idx >= 6)  return 'Rare';
-    if (idx >= 3)  return 'Uncommon';
-    return 'Common';
-  }
-
-  // --- Запасной способ 2: rarity (строка) ---
-  var rawRarity = (unit.rarity || '').toString().trim();
-
-  if (!rawRarity) {
-    throw new Error('Не удалось определить редкость (нет ни rank, ни progressionIndex, ни rarity)');
-  }
-
-  // Убираем префикс вида "3 Star ", "5Star " и т.п.
-  var starRegex = /^(\d+\s*Star\s+)?(.+)$/i;
-  var match = rawRarity.match(starRegex);
-  var rarity = match ? match[2].trim() : rawRarity;
-
-  // Приводим к формату: первая буква заглавная, остальные строчные
-  rarity = rarity.charAt(0).toUpperCase() + rarity.slice(1).toLowerCase();
-
-  // Ищем точное совпадение в RARITY_ORDER
-  for (var i = 0; i < RARITY_ORDER.length; i++) {
-    if (rarity === RARITY_ORDER[i]) {
-      return RARITY_ORDER[i];
-    }
-  }
-
-  // Ищем как подстроку (например, "Epic" внутри "EpicSomething")
-  for (var j = 0; j < RARITY_ORDER.length; j++) {
-    if (rarity.indexOf(RARITY_ORDER[j]) !== -1) {
-      return RARITY_ORDER[j];
-    }
-  }
-
-  throw new Error('Неизвестная редкость: «' + rawRarity + '»');
 }
 
 /**
@@ -699,26 +710,23 @@ function parseWinRateValue(value) {
 // ============================================================================
 
 /**
- * Строит 5 команд защиты (по 5 персонажей в каждой).
+ * FIX 2 — Строит 5 команд защиты (по 5 персонажей в каждой).
  * Использует жадный алгоритм: от старшего капа к младшему.
- * Если редкость персонажа выше капа линии — его эффективная сила
- * ограничивается максимальной силой для этого капа.
- * Отобранный персонаж исключается из пула.
+ *
+ * Ключевое правило Epic-слота (FIX 2):
+ *   "Epic slot" означает, что персонаж должен быть прокачан до Gold 1
+ *   (rawRank >= 10). Персонажи уровня Silver (rawRank 7–9) в Epic-слот
+ *   НЕ попадают, даже если их редкость «Epic» по новой номенклатуре.
+ *
+ * Отобранный персонаж исключается из пула. Возвращает также список
+ * использованных имён для исключения из нападения (FIX 4).
  *
  * @param {Object[]} roster — ростер игрока
- * @param {string[]} capsList — массив из 5 rarity caps
+ * @param {string[]} capsList — массив из 5 rarity caps (строки)
  * @param {Object} metaStats — мета-статистика
- * @return {Object[][]} массив из 5 команд, каждая — массив из 5 персонажей
+ * @return {Object} { defenseTeams, usedNames }
  */
 function buildDefenseTeams(roster, capsList, metaStats) {
-  // --------------------------------------------------------------------------
-  // Вспомогательная таблица: преобразование ранга из шкалы RANK_POWER (0–5)
-  // в сырой целочисленный ранг API (0–17+). Используем верхнюю границу
-  // каждого тира для согласованности с RARITY_MAX_RANK:
-  //   Stone(0)→0, Iron(1)→3, Bronze(2)→6, Silver(3)→9, Gold(4)→12, Diamond(5)→17
-  // --------------------------------------------------------------------------
-  var RANK_POWER_TO_RAW = [0, 3, 6, 9, 12, 17];
-
   // --- Шаг 1: Создание пула доступных персонажей ---
   var pool = [];
   for (var i = 0; i < roster.length; i++) {
@@ -734,6 +742,7 @@ function buildDefenseTeams(roster, capsList, metaStats) {
       name: unit.name,
       rarity: unit.rarity,
       rank: unit.rank,          // значение по шкале RANK_POWER (0–5)
+      rawRank: unit.rawRank,    // FIX 2: сырой ранг из API
       defWinRate: defWinRate
     });
   }
@@ -742,63 +751,56 @@ function buildDefenseTeams(roster, capsList, metaStats) {
 
   // --- Шаг 2: Жадный перебор капов от старшего к младшему ---
   var defenseTeams = [];
+  var usedNames = [];  // FIX 4: отслеживаем использованные имена
 
   for (var c = 0; c < capsList.length; c++) {
     var cap = capsList[c];
-    var capIndex = RARITY_ORDER.indexOf(cap);
+    var maxRawRank = CAP_MAX_RANK[cap];
 
-    if (capIndex === -1) {
+    if (maxRawRank === undefined) {
       log('ВНИМАНИЕ: неизвестный кап «' + cap + '», пропускаем линию защиты #' + (c + 1));
       defenseTeams.push([]);
       continue;
     }
 
-    // --- Шаг 2a: Фильтрация пула — eligible (не ниже капа) и reserve (ниже капа) ---
-    // ПРИМЕЧАНИЕ: в RARITY_ORDER меньший индекс = более высокая редкость
-    // (Legendary=0, Epic=1, Rare=2, Uncommon=3, Common=4).
-    //   ri <= capIndex → персонаж НЕ НИЖЕ капа → eligible
-    //   ri >  capIndex → персонаж НИЖЕ капа      → reserve (аварийное заполнение)
+    // FIX 2: для Epic-слотов дополнительно проверяем rawRank >= GOLD_1 (10)
+    var isEpicSlot = (cap === 'Epic');
+    var minRawRankForSlot = isEpicSlot ? RAW_RANK_THRESHOLDS.GOLD_1 : 0;
+
+    // --- Шаг 2a: Фильтрация пула — eligible и reserve ---
+    // eligible: персонажи, подходящие под кап (rawRank <= maxRawRank И для Epic >= GOLD_1)
+    // reserve:  персонажи, не подходящие под кап (для аварийного заполнения)
     var eligible = [];
     var reserve = [];
     for (var p = 0; p < pool.length; p++) {
-      var unit = pool[p];
-      var ri = RARITY_ORDER.indexOf(unit.rarity);
+      var poolUnit = pool[p];
+      var rawRank = poolUnit.rawRank;
 
-      if (ri === -1) {
-        // Неизвестная редкость — в резерв (не можем определить, годится ли)
-        unit.effectiveRank = 0;
-        unit.defenseScore = 0;
-        reserve.push(unit);
-        log('Персонаж с неизвестной редкостью помещён в резерв защиты: ' + unit.name + ' (' + unit.rarity + ')');
-        continue;
-      }
-
-      if (ri <= capIndex) {
-        // Персонаж не ниже капа — eligible для отбора
-        eligible.push(unit);
+      if (rawRank > maxRawRank) {
+        // Выше капа — в резерв
+        poolUnit.effectiveRank = 0;
+        poolUnit.defenseScore = 0;
+        reserve.push(poolUnit);
+      } else if (rawRank < minRawRankForSlot) {
+        // FIX 2: ниже Gold 1 для Epic-слота — в резерв
+        poolUnit.effectiveRank = 0;
+        poolUnit.defenseScore = 0;
+        reserve.push(poolUnit);
       } else {
-        // Персонаж ниже капа — в резерв
-        reserve.push(unit);
+        // Подходит под кап — eligible
+        eligible.push(poolUnit);
       }
     }
 
-    log('Защита #' + (c + 1) + ' [кап: ' + cap + ']: eligible=' + eligible.length + ', reserve=' + reserve.length);
+    log('Защита #' + (c + 1) + ' [кап: ' + cap + ', maxRawRank=' + maxRawRank +
+        (isEpicSlot ? ', minGold1' : '') + ']: eligible=' + eligible.length +
+        ', reserve=' + reserve.length);
 
     // --- Шаг 2b: Расчёт effectiveRank и defenseScore для eligible ---
     for (var e = 0; e < eligible.length; e++) {
       var eu = eligible[e];
-      var ri = RARITY_ORDER.indexOf(eu.rarity);
-
-      var effectiveRankRaw;
-
-      //   ri < capIndex  → персонаж СИЛЬНЕЕ капа → срезка до максимума капа
-      //   ri == capIndex → персонаж РОВНО капу   → используем фактический ранг
-      if (ri < capIndex) {
-        effectiveRankRaw = RARITY_MAX_RANK[cap];
-      } else {
-        effectiveRankRaw = RANK_POWER_TO_RAW[eu.rank];
-      }
-
+      // effectiveRank срезается до maxRawRank (cap), если персонаж сильнее
+      var effectiveRankRaw = Math.min(eu.rawRank, maxRawRank);
       eu.effectiveRank = effectiveRankRaw;
       eu.defenseScore = effectiveRankRaw * eu.defWinRate;
     }
@@ -810,7 +812,7 @@ function buildDefenseTeams(roster, capsList, metaStats) {
 
     // --- Шаг 2d: Отбор топ-5 из eligible ---
     var team = [];
-    var selectedNames = [];  // для удаления из пула после формирования команды
+    var selectedNames = [];
 
     var takeFromEligible = Math.min(5, eligible.length);
     for (var t = 0; t < takeFromEligible; t++) {
@@ -820,25 +822,31 @@ function buildDefenseTeams(roster, capsList, metaStats) {
         name: selected.name,
         rarity: selected.rarity,
         rank: selected.rank,
+        rawRank: selected.rawRank,
         defWinRate: selected.defWinRate,
         effectiveRank: selected.effectiveRank,
         defenseScore: selected.defenseScore
       });
     }
 
-    // --- Шаг 2e: Если eligible < 5 — добираем из reserve ---
+    // --- Шаг 2e: Если eligible < 5 — добираем из reserve (сортируем по rawRank) ---
     if (team.length < 5 && reserve.length > 0) {
+      // Сортируем резерв по убыванию rawRank (лучшие — вперёд)
+      reserve.sort(function(a, b) {
+        return b.rawRank - a.rawRank;
+      });
       var needed = 5 - team.length;
       var takeFromReserve = Math.min(needed, reserve.length);
       var reserveNames = [];
-      for (var r = 0; r < takeFromReserve; r++) {
-        var filler = reserve[r];
+      for (var rf = 0; rf < takeFromReserve; rf++) {
+        var filler = reserve[rf];
         selectedNames.push(filler.name);
         reserveNames.push(filler.name);
         team.push({
           name: filler.name,
           rarity: filler.rarity,
           rank: filler.rank,
+          rawRank: filler.rawRank,
           defWinRate: filler.defWinRate,
           effectiveRank: 0,
           defenseScore: 0
@@ -854,6 +862,7 @@ function buildDefenseTeams(roster, capsList, metaStats) {
         name: '—',
         rarity: '',
         rank: 0,
+        rawRank: 0,
         defWinRate: 0,
         effectiveRank: 0,
         defenseScore: 0
@@ -861,17 +870,27 @@ function buildDefenseTeams(roster, capsList, metaStats) {
       log('Защита #' + (c + 1) + ': не хватило персонажей, добавлен прочерк (slot ' + team.length + ')');
     }
 
-    // --- Шаг 2g: Удаление отобранных персонажей из пула (и eligible, и reserve) ---
-    pool = pool.filter(function(u) {
-      return selectedNames.indexOf(u.name) === -1;
-    });
+    // --- Шаг 2g: Удаление отобранных персонажей из пула ---
+    var newPool = [];
+    for (var pi = 0; pi < pool.length; pi++) {
+      if (selectedNames.indexOf(pool[pi].name) === -1) {
+        newPool.push(pool[pi]);
+      }
+    }
+    pool = newPool;
+
+    // --- Шаг 2h: Добавляем имена в глобальный список использованных (FIX 4) ---
+    for (var sni = 0; sni < selectedNames.length; sni++) {
+      usedNames.push(selectedNames[sni]);
+    }
 
     // --- Логирование состава команды ---
     var totalScore = 0;
     var names = [];
     for (var tn = 0; tn < team.length; tn++) {
       totalScore += team[tn].defenseScore;
-      names.push(team[tn].name + ' (ранг:' + team[tn].effectiveRank + ', score:' + team[tn].defenseScore.toFixed(2) + ')');
+      names.push(team[tn].name + ' (эфф.ранг:' + team[tn].effectiveRank +
+          ', score:' + team[tn].defenseScore.toFixed(2) + ')');
     }
     log('Защита #' + (c + 1) + ' [кап: ' + cap + ']: ' +
         names.join(' | ') +
@@ -880,7 +899,13 @@ function buildDefenseTeams(roster, capsList, metaStats) {
     defenseTeams.push(team);
   }
 
-  return defenseTeams;
+  log('Защита: использовано ' + usedNames.length + ' уникальных персонажей');
+
+  // FIX 4: возвращаем и команды, и список имён для исключения из нападения
+  return {
+    defenseTeams: defenseTeams,
+    usedNames: usedNames
+  };
 }
 
 // ============================================================================
@@ -888,108 +913,114 @@ function buildDefenseTeams(roster, capsList, metaStats) {
 // ============================================================================
 
 /**
- * Строит 10 команд нападения (по 5 персонажей в каждой).
- * Берёт топ-50 персонажей по Offense Score и нарезает на 10 команд.
- * Эффективный ранг каждого персонажа урезается по высшему капу поля боя
- * (та же логика Rarity Cap, что и в защите).
+ * FIX 3/4/6 — Строит 10 команд нападения (по 5 персонажей в каждой).
+ *
+ * FIX 3: Используем НАИХУДШИЙ (минимальный) кап для offence.
+ *   Атакующий может войти на ЛЮБУЮ линию, поэтому ограничиваем по самой
+ *   слабой (минимальный maxRawRank среди всех капов).
+ *
+ * FIX 4: Персонажи из защиты ИСКЛЮЧАЮТСЯ из нападения.
+ *
+ * FIX 6: Резерв сортируется по offenseScore перед добавлением в команды.
  *
  * @param {Object[]} roster — ростер игрока
  * @param {Object} metaStats — мета-статистика
- * @param {string[]} capsList — массив из 5 rarity caps (используется высший, capsList[0])
+ * @param {string[]} capsList — массив из 5 rarity caps
+ * @param {string[]} defUsedNames — имена персонажей, уже использованных в защите (FIX 4)
  * @return {Object[][]} массив из 10 команд, каждая — массив из 5 персонажей
  */
-function buildOffenseTeams(roster, metaStats, capsList) {
-  // Таблица для преобразования ранга из шкалы RANK_POWER (0–5) в сырой ранг API (0–17).
-  // Используется та же таблица, что и в buildDefenseTeams, для согласованности:
-  //   Stone(0)→0, Iron(1)→3, Bronze(2)→6, Silver(3)→9, Gold(4)→12, Diamond(5)→17
-  var RANK_POWER_TO_RAW = [0, 3, 6, 9, 12, 17];
-
-  // --- Определяем высший кап (первый в списке — самый сильный) ---
-  var highestCap = (capsList && capsList.length > 0) ? capsList[0] : null;
-  var highestCapIndex = highestCap ? RARITY_ORDER.indexOf(highestCap) : -1;
-
-  if (highestCapIndex === -1) {
-    log('ВНИМАНИЕ: не удалось определить высший кап для нападения, ранг не урезается.');
-  } else {
-    log('Нападение: высший кап = ' + highestCap + ' (индекс ' + highestCapIndex + '), макс. ранг = ' + RARITY_MAX_RANK[highestCap]);
+function buildOffenseTeams(roster, metaStats, capsList, defUsedNames) {
+  // FIX 3: находим наихудший (минимальный) кап среди всех линий
+  // Атакующий должен подходить под САМУЮ СЛАБУЮ линию.
+  var worstMaxRawRank = Infinity;
+  for (var ci = 0; ci < capsList.length; ci++) {
+    var capRank = CAP_MAX_RANK[capsList[ci]];
+    if (capRank !== undefined && capRank < worstMaxRawRank) {
+      worstMaxRawRank = capRank;
+    }
   }
 
-  // --- Шаг 1: Формирование eligible (не ниже капа) и reserve (ниже капа) ---
-  // ПРИМЕЧАНИЕ: в RARITY_ORDER меньший индекс = более высокая редкость
-  //   ri <= highestCapIndex → персонаж НЕ НИЖЕ капа → eligible
-  //   ri >  highestCapIndex → персонаж НИЖЕ капа      → reserve
-  var eligible = [];
-  var reserve = [];
+  if (worstMaxRawRank === Infinity) {
+    log('ВНИМАНИЕ: не удалось определить наихудший кап для нападения, ранг не урезается.');
+    worstMaxRawRank = 17; // без ограничений
+  } else {
+    log('Нападение: наихудший кап = ' + worstMaxRawRank + ' (rawRank)');
+  }
+
+  // FIX 4: исключаем персонажей из защиты
+  var available = [];
   for (var i = 0; i < roster.length; i++) {
     var unit = roster[i];
-    var stats = metaStats[unit.name];
+    if (defUsedNames.indexOf(unit.name) === -1) {
+      available.push(unit);
+    }
+  }
+
+  log('Построение команд нападения: доступно ' + available.length +
+      ' персонажей (исключено ' + (roster.length - available.length) + ' из защиты)');
+
+  // --- Шаг 1: Формирование eligible и reserve по наихудшему капу ---
+  var eligible = [];
+  var reserve = [];
+  for (var j = 0; j < available.length; j++) {
+    var avUnit = available[j];
+    var stats = metaStats[avUnit.name];
 
     // Если персонажа нет в мета-статистике — offWinRate = 0
     var offWinRate = (stats && typeof stats.offWinRate === 'number')
       ? stats.offWinRate
       : 0;
 
-    // Преобразуем ранг из шкалы RANK_POWER (0–5) в сырой ранг API (0–17)
-    var rawRank = (unit.rank >= 0 && unit.rank < RANK_POWER_TO_RAW.length)
-      ? RANK_POWER_TO_RAW[unit.rank]
-      : 0;
+    // Используем сырой ранг из ростера напрямую (FIX 1)
+    var rawRank = avUnit.rawRank;
 
-    // --- Расчёт effectiveRank с учётом высшего капа ---
-    var rarityIndex = RARITY_ORDER.indexOf(unit.rarity);
-    var effectiveRankRaw;
+    // effectiveRank срезается по наихудшему капу (Math.min)
+    var effectiveRankRaw = Math.min(rawRank, worstMaxRawRank);
 
-    if (rarityIndex === -1) {
-      // Неизвестная редкость — используем сырой ранг без срезки
-      effectiveRankRaw = rawRank;
-      log('Персонаж с неизвестной редкостью в нападении: ' + unit.name + ' (' + unit.rarity + ')');
-    } else if (highestCapIndex !== -1 && rarityIndex < highestCapIndex) {
-      // Персонаж превышает высший кап — срезаем эффективный ранг до максимума капа
-      effectiveRankRaw = RARITY_MAX_RANK[highestCap];
-    } else {
-      // Персонаж в пределах капа — используем фактический ранг (сырой)
-      effectiveRankRaw = rawRank;
-    }
-
-    // --- Шаг 2: Расчёт offenseScore = effectiveRank * offWinRate ---
+    // Расчёт offenseScore = effectiveRank × offWinRate
     var offenseScore = effectiveRankRaw * offWinRate;
 
     var unitObj = {
-      name: unit.name,
-      rarity: unit.rarity,
-      rank: unit.rank,
+      name: avUnit.name,
+      rarity: avUnit.rarity,
+      rank: avUnit.rank,
       rawRank: rawRank,
       effectiveRank: effectiveRankRaw,
       offWinRate: offWinRate,
       offenseScore: offenseScore
     };
 
-    // --- Фильтрация: персонажи не ниже капа — в eligible, ниже — в reserve ---
-    // Персонажи с неизвестной редкостью (rarityIndex === -1) тоже идут в eligible,
-    // так как мы не можем определить, ниже ли они капа.
-    if (rarityIndex === -1 || highestCapIndex === -1 || rarityIndex <= highestCapIndex) {
+    // Персонажи в рамках наихудшего капа → eligible
+    // Персонажи выше капа → reserve (FIX 6: позже отсортируем)
+    if (rawRank <= worstMaxRawRank) {
       eligible.push(unitObj);
     } else {
       reserve.push(unitObj);
     }
   }
 
-  log('Построение команд нападения: eligible=' + eligible.length + ', reserve=' + reserve.length);
+  log('Нападение: eligible=' + eligible.length + ', reserve=' + reserve.length);
 
-  // --- Шаг 3: Сортировка eligible по убыванию offenseScore ---
+  // --- Шаг 2: Сортировка eligible по убыванию offenseScore ---
   eligible.sort(function(a, b) {
     return b.offenseScore - a.offenseScore;
   });
 
-  // --- Шаг 4: Берём топ-50 персонажей из eligible ---
+  // --- Шаг 3: Берём топ-50 персонажей из eligible ---
   var topCount = Math.min(50, eligible.length);
   var topUnits = eligible.slice(0, topCount);
-  // Резерв: оставшиеся eligible за пределами топ-50 + персонажи ниже капа
+  // Резерв: оставшиеся eligible за пределами топ-50 + персонажи выше капа
   var reserveUnits = eligible.slice(topCount).concat(reserve);
 
-  log('Отобрано топ-' + topCount + ' персонажей для команд нападения' +
-      (reserveUnits.length > 0 ? ' (резерв: ' + reserveUnits.length + ')' : ''));
+  // FIX 6: сортируем резерв по убыванию offenseScore перед добавлением
+  reserveUnits.sort(function(a, b) {
+    return b.offenseScore - a.offenseScore;
+  });
 
-  // --- Шаг 5: Нарезка по 5 персонажей в команду (ровно 10 команд) ---
+  log('Отобрано топ-' + topCount + ' персонажей для команд нападения' +
+      (reserveUnits.length > 0 ? ' (резерв: ' + reserveUnits.length + ', отсортирован)' : ''));
+
+  // --- Шаг 4: Нарезка по 5 персонажей в команду (ровно 10 команд) ---
   var offenseTeams = [];
   var TEAMS_COUNT = 10;
   var TEAM_SIZE = 5;
@@ -999,18 +1030,21 @@ function buildOffenseTeams(roster, metaStats, capsList) {
     var end = Math.min(start + TEAM_SIZE, topUnits.length);
     var team = topUnits.slice(start, end);
 
-    // --- Шаг 5a: Если команда меньше 5 — дополняем из резерва ---
+    // --- Шаг 4a: Если команда меньше 5 — дополняем из резерва (FIX 6: уже отсортирован) ---
     if (team.length < TEAM_SIZE && reserveUnits.length > 0) {
       var needed = TEAM_SIZE - team.length;
       var fillCount = Math.min(needed, reserveUnits.length);
       var fillUnits = reserveUnits.splice(0, fillCount);
+      var fillNames = [];
+      for (var fi = 0; fi < fillUnits.length; fi++) {
+        fillNames.push(fillUnits[fi].name);
+      }
       log('Команда нападения #' + (t + 1) + ': дополнена ' + fillCount +
-          ' персонажами из резерва (offWinRate ≈ 0): ' +
-          fillUnits.map(function(u) { return u.name; }).join(', '));
+          ' персонажами из резерва: ' + fillNames.join(', '));
       team = team.concat(fillUnits);
     }
 
-    // --- Шаг 5b: Если всё ещё < 5 — заполняем прочерками ---
+    // --- Шаг 4b: Если всё ещё < 5 — заполняем прочерками ---
     while (team.length < TEAM_SIZE) {
       team.push({
         name: '—',
@@ -1041,7 +1075,7 @@ function buildOffenseTeams(roster, metaStats, capsList) {
     offenseTeams.push(team);
   }
 
-  // --- Шаг 6: Возврат результата ---
+  // --- Шаг 5: Возврат результата ---
   return offenseTeams;
 }
 
